@@ -679,6 +679,37 @@ class TrigramLanguageModel:
         """Tokenize and return the base-10 log probability of raw text."""
         return self.score_ids(self.tokenizer.encode_text(text))
 
+    def pruned(self, min_count: int) -> TrigramLanguageModel:
+        """Return a new model with trigrams below *min_count* removed.
+
+        Trigrams with counts less than *min_count* are dropped, the derived
+        bigram/unigram counts and all smoothing statistics are recalculated.
+        The original model is left unchanged.
+        """
+        if min_count < 1:
+            raise ValueError("min_count must be at least 1")
+
+        pruned_trigrams = Counter(
+            {t: c for t, c in self.trigram_counts.items() if c >= min_count}
+        )
+
+        # Derive bigram and unigram counts from pruned trigrams.
+        pruned_bigrams: Counter[tuple[int, int]] = Counter()
+        pruned_unigrams: Counter[int] = Counter()
+        for (prev2, prev, curr), count in pruned_trigrams.items():
+            pruned_bigrams[prev, curr] += count
+            pruned_unigrams[curr] += count
+
+        new_model = TrigramLanguageModel(
+            tokenizer=self.tokenizer,
+            unk_pseudocount=self.unk_pseudocount,
+            fallback_discount=self.fallback_discount,
+        )
+        new_model._set_fitted_counts(
+            pruned_unigrams, pruned_bigrams, pruned_trigrams
+        )
+        return new_model
+
     def _unigram_probability(self, token_id: int) -> float:
         count = float(self._continuation_unigram_counts.get(token_id, 0))
         if token_id == self.tokenizer.unk_id:

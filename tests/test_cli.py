@@ -138,6 +138,17 @@ class CommandLineTests(unittest.TestCase):
             read_jsonl_sentences(bad)
         self.assertIn("missing 'text' key", str(ctx.exception))
 
+    def test_min_count_prunes_model(self) -> None:
+        output = self.run_cli(
+            str(self.training_file),
+            str(self.evaluation_file),
+            "--min-count",
+            "2",
+        )
+
+        self.assertIn("Tokenization: word", output)
+        self.assertIn("Perplexity:", output)
+
 
 if __name__ == "__main__":
     unittest.main()

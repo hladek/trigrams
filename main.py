@@ -120,6 +120,12 @@ def create_parser() -> argparse.ArgumentParser:
         default="text",
         help="input file format (default: text)",
     )
+    parser.add_argument(
+        "--min-count",
+        type=int,
+        default=2,
+        help="minimum trigram count to retain (default: 2)",
+    )
     return parser
 
 
@@ -181,6 +187,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         model = _build_model(args, training_sentences)
         model.fit_texts(training_sentences)
+        model = model.pruned(args.min_count)
         result = evaluate(model, evaluation_sentences)
     except (OSError, ValueError) as error:
         parser.error(str(error))

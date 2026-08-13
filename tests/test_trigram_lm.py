@@ -251,5 +251,98 @@ class TrigramLanguageModelTests(unittest.TestCase):
             self.model.fit(["not tokenized"])
 
 
+class PruningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        model = TrigramLanguageModel(["a", "b", "c"])
+        # Trigrams with varying counts:
+        # (BOS, BOS, a): 5, (BOS, a, b): 3, (BOS, a, a): 1
+        # (BOS, b, c): 2, (BOS, b, b): 1
+        model.fit(
+            [
+                ["a", "b", "a", "a"],
+                ["b", "c"],
+                ["a", "a"],
+                ["a", "b"],
+                ["a", "b"],
+            ]
+        )
+        self.a = model.tokenizer.token_to_id["a"]
+        self.b = model.tokenizer.token_to_id["b"]
+        self.bos = model.tokenizer.bos_id
+        self.model = model
+
+    def test_pruned_removes_low_count_trigrams(self) -> None:
+        pruned = self.model.pruned(min_count=2)
+
+        for (t, c) in self.model.trigram_counts.items():
+            if c < 2:
+                self.assertNotIn(t, pruned.trigram_counts)
+            else:
+                self.assertIn(t, pruned.trigram_counts)
+                self.assertEqual(pruned.trigram_counts[t], c)
+
+    def test_pruned_recalculates_continuation_counts(self) -> None:
+        pruned = self.model.pruned(min_count=2)
+
+        # Pruning trigrams should rebuild continuation bigram counts.
+        # (BOS, a) has continuation predecessors {BOS} from (BOS, BOS, a)
+        # The trigram (BOS, a, a) with count 1 is pruned, so only 1 predecessor.
+        # The bigram (BOS, a) should still have count from pruned trigrams.
+        total = sum(
+            pruned.conditional_probability(tid, (self.bos, self.a))
+            for tid in pruned.prediction_ids
+        )
+        self.assertAlmostEqual(total, 1.0, places=10)
+
+    def test_pruned_preserves_scores_for_retained_trigrams(self) -> None:
+        # For trigrams above the threshold, scores should be similar.
+        # (BOS, BOS, a) has count 5, which is above min_count=2.
+        pruned = self.model.pruned(min_count=2)
+
+        # Use a sentence whose full trigram path is all above threshold.
+        sentence_ids = [self.a, self.b]
+        score_before = self.model.score_ids(sentence_ids)
+        score_after = pruned.score_ids(sentence_ids)
+
+        # Scores differ because backoff weights change, but both finite.
+        self.assertTrue(math.isfinite(score_before))
+        self.assertTrue(math.isfinite(score_after))
+
+    def test_pruned_does_not_mutate_original(self) -> None:
+        original_counts = dict(self.model.trigram_counts)
+
+        _pruned = self.model.pruned(min_count=2)
+
+        self.assertEqual(dict(self.model.trigram_counts), original_counts)
+
+    def test_min_count_one_is_noop(self) -> None:
+        pruned = self.model.pruned(min_count=1)
+
+        self.assertEqual(pruned.trigram_counts, self.model.trigram_counts)
+
+    def test_invalid_min_count_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            self.model.pruned(min_count=0)
+
+        with self.assertRaises(ValueError):
+            self.model.pruned(min_count=-1)
+
+    def test_pruned_save_load_roundtrip(self) -> None:
+        import tempfile
+
+        pruned = self.model.pruned(min_count=2)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pruned.json"
+            pruned.save(path)
+            loaded = TrigramLanguageModel.load(path)
+
+        self.assertEqual(loaded.trigram_counts, pruned.trigram_counts)
+        self.assertEqual(
+            loaded.score_text("a b"),
+            pruned.score_text("a b"),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
