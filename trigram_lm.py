@@ -12,17 +12,37 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import Literal
+
+from tokenizers import Encoding, Tokenizer
+
+
+Tokenization = Literal["whitespace", "character", "huggingface"]
 
 
 class VocabularyTokenizer:
-    """Whitespace tokenizer backed by a fixed string vocabulary."""
+    """Configurable text tokenizer backed by a fixed string vocabulary.
+
+    ``whitespace`` tokenization splits on runs of whitespace. ``character``
+    tokenization emits every character, including whitespace characters.
+    """
 
     UNK = "<unk>"
     BOS = "<s>"
     EOS = "</s>"
     SPECIAL_TOKENS = (UNK, BOS, EOS)
 
-    def __init__(self, vocabulary: Iterable[str]) -> None:
+    def __init__(
+        self,
+        vocabulary: Iterable[str],
+        *,
+        tokenization: Tokenization = "whitespace",
+    ) -> None:
+        if tokenization not in ("whitespace", "character"):
+            raise ValueError(
+                "tokenization must be either 'whitespace' or 'character'"
+            )
+
         tokens = list(vocabulary)
         if any(not isinstance(token, str) for token in tokens):
             raise TypeError("all vocabulary entries must be strings")
@@ -37,6 +57,12 @@ class VocabularyTokenizer:
         self._token_to_id = MappingProxyType(
             {token: token_id for token_id, token in enumerate(tokens)}
         )
+        self._tokenization: Tokenization = tokenization
+
+    @property
+    def tokenization(self) -> Tokenization:
+        """The strategy used by :meth:`tokenize`."""
+        return self._tokenization
 
     @property
     def vocabulary(self) -> tuple[str, ...]:
@@ -61,11 +87,17 @@ class VocabularyTokenizer:
     def __len__(self) -> int:
         return len(self._id_to_token)
 
+    @property
+    def token_ids(self) -> tuple[int, ...]:
+        return tuple(range(len(self)))
+
     def tokenize(self, text: str) -> list[str]:
-        """Split text on whitespace without changing case or punctuation."""
+        """Split text using the configured tokenization strategy."""
         if not isinstance(text, str):
             raise TypeError("text must be a string")
-        return text.split()
+        if self.tokenization == "whitespace":
+            return text.split()
+        return list(text)
 
     def encode(self, tokens: Iterable[str]) -> list[int]:
         """Map tokens to IDs, mapping out-of-vocabulary tokens to ``<unk>``."""
@@ -95,6 +127,131 @@ class VocabularyTokenizer:
             raise ValueError(f"invalid token ID: {token_id!r}")
 
 
+class HuggingFaceTokenizer:
+    """Adapt an existing :mod:`tokenizers` tokenizer for the language model.
+
+    Text is encoded without the Hugging Face tokenizer's post-processed special
+    tokens because sentence boundaries are managed by :class:`TrigramLanguageModel`.
+    Existing vocabulary IDs are preserved. Missing ``<unk>``, ``<s>``, and
+    ``</s>`` entries are added only to this adapter; the wrapped tokenizer is
+    never modified.
+    """
+
+    UNK = VocabularyTokenizer.UNK
+    BOS = VocabularyTokenizer.BOS
+    EOS = VocabularyTokenizer.EOS
+
+    def __init__(self, tokenizer: Tokenizer) -> None:
+        if not isinstance(tokenizer, Tokenizer):
+            raise TypeError("tokenizer must be a tokenizers.Tokenizer")
+
+        vocabulary = tokenizer.get_vocab(with_added_tokens=True)
+        if set(vocabulary.values()) != set(range(len(vocabulary))):
+            raise ValueError(
+                "the Hugging Face tokenizer vocabulary IDs must be contiguous"
+            )
+
+        id_to_token = [""] * len(vocabulary)
+        for token, token_id in vocabulary.items():
+            id_to_token[token_id] = token
+
+        self._tokenizer = tokenizer
+        token_to_id = dict(vocabulary)
+
+        configured_unk = getattr(tokenizer.model, "unk_token", None)
+        unk_token = configured_unk if configured_unk in token_to_id else self.UNK
+        self._unk_id = self._get_or_append(token_to_id, id_to_token, unk_token)
+        self._bos_id = self._get_or_append(token_to_id, id_to_token, self.BOS)
+        self._eos_id = self._get_or_append(token_to_id, id_to_token, self.EOS)
+
+        self._id_to_token = tuple(id_to_token)
+        self._token_to_id = MappingProxyType(token_to_id)
+
+    @staticmethod
+    def _get_or_append(
+        token_to_id: dict[str, int], id_to_token: list[str], token: str
+    ) -> int:
+        token_id = token_to_id.get(token)
+        if token_id is not None:
+            return token_id
+        token_id = len(id_to_token)
+        token_to_id[token] = token_id
+        id_to_token.append(token)
+        return token_id
+
+    @property
+    def backend(self) -> Tokenizer:
+        """The wrapped tokenizer instance."""
+        return self._tokenizer
+
+    @property
+    def tokenization(self) -> Tokenization:
+        return "huggingface"
+
+    @property
+    def vocabulary(self) -> tuple[str, ...]:
+        return self._id_to_token
+
+    @property
+    def token_to_id(self) -> Mapping[str, int]:
+        return self._token_to_id
+
+    @property
+    def token_ids(self) -> tuple[int, ...]:
+        return tuple(range(len(self)))
+
+    @property
+    def unk_id(self) -> int:
+        return self._unk_id
+
+    @property
+    def bos_id(self) -> int:
+        return self._bos_id
+
+    @property
+    def eos_id(self) -> int:
+        return self._eos_id
+
+    def __len__(self) -> int:
+        return len(self._id_to_token)
+
+    def tokenize(self, text: str) -> list[str]:
+        """Tokenize text with the wrapped tokenizer, without special tokens."""
+        return self._encode(text).tokens
+
+    def encode(self, tokens: Iterable[str]) -> list[int]:
+        """Map already-tokenized Hugging Face token strings to their IDs."""
+        encoded: list[int] = []
+        for token in tokens:
+            if not isinstance(token, str):
+                raise TypeError("tokens must be strings")
+            token_id = self._token_to_id.get(token, self.unk_id)
+            if token_id in (self.bos_id, self.eos_id):
+                raise ValueError("sentence boundary tokens are inserted automatically")
+            encoded.append(token_id)
+        return encoded
+
+    def encode_text(self, text: str) -> list[int]:
+        """Encode raw text without adding tokenizer-specific special tokens."""
+        return list(self._encode(text).ids)
+
+    def decode(self, token_ids: Iterable[int]) -> list[str]:
+        decoded: list[str] = []
+        for token_id in token_ids:
+            self._validate_id(token_id)
+            decoded.append(self._id_to_token[token_id])
+        return decoded
+
+    def _encode(self, text: str) -> Encoding:
+        if not isinstance(text, str):
+            raise TypeError("text must be a string")
+        return self._tokenizer.encode(text, add_special_tokens=False)
+
+    def _validate_id(self, token_id: int) -> None:
+        if type(token_id) is not int or not 0 <= token_id < len(self):
+            raise ValueError(f"invalid token ID: {token_id!r}")
+
+
 @dataclass(frozen=True)
 class _Discounts:
     one: float
@@ -114,8 +271,10 @@ class TrigramLanguageModel:
 
     def __init__(
         self,
-        vocabulary: Iterable[str],
+        vocabulary: Iterable[str] | Tokenizer | None = None,
         *,
+        tokenization: Tokenization = "whitespace",
+        tokenizer: Tokenizer | HuggingFaceTokenizer | None = None,
         unk_pseudocount: float = 1.0,
         fallback_discount: float = 0.75,
     ) -> None:
@@ -124,12 +283,37 @@ class TrigramLanguageModel:
         if not math.isfinite(fallback_discount) or not 0 < fallback_discount < 1:
             raise ValueError("fallback_discount must be finite and between 0 and 1")
 
-        self.tokenizer = VocabularyTokenizer(vocabulary)
+        if isinstance(vocabulary, Tokenizer):
+            if tokenizer is not None:
+                raise ValueError("pass a Hugging Face tokenizer only once")
+            tokenizer = vocabulary
+            vocabulary = None
+
+        if tokenizer is not None:
+            if vocabulary is not None:
+                raise ValueError("vocabulary and tokenizer are mutually exclusive")
+            if tokenization != "whitespace":
+                raise ValueError(
+                    "tokenization cannot be set when using a Hugging Face tokenizer"
+                )
+            self.tokenizer = (
+                tokenizer
+                if isinstance(tokenizer, HuggingFaceTokenizer)
+                else HuggingFaceTokenizer(tokenizer)
+            )
+        else:
+            if vocabulary is None:
+                raise ValueError("vocabulary or tokenizer must be provided")
+            if tokenization == "huggingface":
+                raise ValueError(
+                    "tokenization='huggingface' requires a Hugging Face tokenizer"
+                )
+            self.tokenizer = VocabularyTokenizer(vocabulary, tokenization=tokenization)
         self.unk_pseudocount = float(unk_pseudocount)
         self.fallback_discount = float(fallback_discount)
         self._prediction_ids = tuple(
             token_id
-            for token_id in range(len(self.tokenizer))
+            for token_id in self.tokenizer.token_ids
             if token_id != self.tokenizer.bos_id
         )
         self._clear()
@@ -165,6 +349,28 @@ class TrigramLanguageModel:
 
     def fit(self, sentences: Iterable[Sequence[str]]) -> TrigramLanguageModel:
         """Reset and train the model from an iterable of tokenized sentences."""
+
+        def encoded_sentences():
+            for sentence in sentences:
+                if isinstance(sentence, (str, bytes)):
+                    raise TypeError("each sentence must be a sequence of string tokens")
+                yield self.tokenizer.encode(sentence)
+
+        return self.fit_ids(encoded_sentences())
+
+    def fit_texts(self, sentences: Iterable[str]) -> TrigramLanguageModel:
+        """Reset and train the model by tokenizing each raw-text sentence."""
+
+        def encoded_sentences():
+            for sentence in sentences:
+                if not isinstance(sentence, str):
+                    raise TypeError("each sentence must be a string")
+                yield self.tokenizer.encode_text(sentence)
+
+        return self.fit_ids(encoded_sentences())
+
+    def fit_ids(self, sentences: Iterable[Sequence[int]]) -> TrigramLanguageModel:
+        """Reset and train the model from token-ID sentences."""
         unigram_counts: Counter[int] = Counter()
         bigram_counts: Counter[tuple[int, int]] = Counter()
         trigram_counts: Counter[tuple[int, int, int]] = Counter()
@@ -173,8 +379,14 @@ class TrigramLanguageModel:
 
         for sentence in sentences:
             if isinstance(sentence, (str, bytes)):
-                raise TypeError("each sentence must be a sequence of string tokens")
-            token_ids = self.tokenizer.encode(sentence)
+                raise TypeError("each sentence must be a sequence of token IDs")
+            token_ids = list(sentence)
+            for token_id in token_ids:
+                self.tokenizer._validate_id(token_id)
+                if token_id in (bos_id, eos_id):
+                    raise ValueError(
+                        "sentence boundary tokens are inserted automatically"
+                    )
             bounded = [bos_id, bos_id, *token_ids, eos_id]
             for index in range(2, len(bounded)):
                 previous_two, previous, current = bounded[index - 2 : index + 1]
@@ -292,6 +504,10 @@ class TrigramLanguageModel:
             history.append(token_id)
         return log_probability
 
+    def score_text(self, text: str) -> float:
+        """Tokenize and return the base-10 log probability of raw text."""
+        return self.score_ids(self.tokenizer.encode_text(text))
+
     def _unigram_probability(self, token_id: int) -> float:
         count = float(self._continuation_unigram_counts.get(token_id, 0))
         if token_id == self.tokenizer.unk_id:
@@ -343,4 +559,9 @@ class TrigramLanguageModel:
             raise RuntimeError("the language model must be fitted before scoring")
 
 
-__all__ = ["TrigramLanguageModel", "VocabularyTokenizer"]
+__all__ = [
+    "HuggingFaceTokenizer",
+    "Tokenization",
+    "TrigramLanguageModel",
+    "VocabularyTokenizer",
+]
