@@ -8,7 +8,7 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
-from main import build_vocabulary, main, read_sentences
+from main import build_vocabulary, main, read_jsonl_sentences, read_sentences
 
 
 class CommandLineTests(unittest.TestCase):
@@ -100,6 +100,43 @@ class CommandLineTests(unittest.TestCase):
                     "huggingface",
                 )
             )
+
+    def test_jsonl_reader_parses_text_key(self) -> None:
+        jsonl_file = self.directory / "data.jsonl"
+        jsonl_file.write_text(
+            '{"text": "the cat"}\n{"text": "the dog"}\n', encoding="utf-8"
+        )
+        sentences = read_jsonl_sentences(jsonl_file)
+        self.assertEqual(sentences, ["the cat", "the dog"])
+
+    def test_jsonl_cli_roundtrip_matches_text(self) -> None:
+        jsonl_train = self.directory / "train.jsonl"
+        jsonl_eval = self.directory / "eval.jsonl"
+        jsonl_train.write_text(
+            '{"text": "the cat"}\n{"text": "the dog"}\n', encoding="utf-8"
+        )
+        jsonl_eval.write_text(
+            '{"text": "the cat"}\n{"text": "the mouse"}\n', encoding="utf-8"
+        )
+        output = self.run_cli(
+            str(jsonl_train), str(jsonl_eval), "--format", "jsonl"
+        )
+        self.assertIn("Tokenization: word", output)
+        self.assertIn("Vocabulary size: 6", output)
+
+    def test_jsonl_reader_rejects_malformed_json(self) -> None:
+        bad = self.directory / "bad.jsonl"
+        bad.write_text("{not json\n", encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            read_jsonl_sentences(bad)
+        self.assertRegex(str(ctx.exception), r"bad\.jsonl:\d+: invalid JSON")
+
+    def test_jsonl_reader_rejects_missing_text_key(self) -> None:
+        bad = self.directory / "nokey.jsonl"
+        bad.write_text('{"other": "value"}\n', encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            read_jsonl_sentences(bad)
+        self.assertIn("missing 'text' key", str(ctx.exception))
 
 
 if __name__ == "__main__":

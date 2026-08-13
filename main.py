@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -39,6 +40,22 @@ def read_sentences(path: Path, encoding: str = "utf-8") -> list[str]:
         for line in path.read_text(encoding=encoding).splitlines()
         if line.strip()
     ]
+
+
+def read_jsonl_sentences(path: Path, encoding: str = "utf-8") -> list[str]:
+    """Read non-blank JSONL lines from *path*, extracting the ``text`` key."""
+    sentences: list[str] = []
+    for lineno, raw in enumerate(path.read_text(encoding=encoding).splitlines(), start=1):
+        if not raw.strip():
+            continue
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path}:{lineno}: invalid JSON: {exc}") from exc
+        if "text" not in obj:
+            raise ValueError(f"{path}:{lineno}: missing 'text' key")
+        sentences.append(obj["text"])
+    return sentences
 
 
 def build_vocabulary(sentences: Sequence[str], tokenization: str) -> list[str]:
@@ -97,6 +114,12 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--encoding", default="utf-8", help="input file encoding (default: utf-8)"
     )
+    parser.add_argument(
+        "--format",
+        choices=("text", "jsonl"),
+        default="text",
+        help="input file format (default: text)",
+    )
     return parser
 
 
@@ -148,8 +171,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        training_sentences = read_sentences(args.train_file, args.encoding)
-        evaluation_sentences = read_sentences(args.evaluation_file, args.encoding)
+        reader = read_jsonl_sentences if args.format == "jsonl" else read_sentences
+        training_sentences = reader(args.train_file, args.encoding)
+        evaluation_sentences = reader(args.evaluation_file, args.encoding)
         if not training_sentences:
             raise ValueError("training file contains no non-blank sentences")
         if not evaluation_sentences:
