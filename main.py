@@ -132,11 +132,6 @@ def create_parser() -> argparse.ArgumentParser:
 def _build_model(
     args: argparse.Namespace, training_sentences: list[str]
 ) -> TrigramLanguageModel:
-    special_tokens = {
-        "unk_token": args.unk_token,
-        "bos_token": args.bos_token,
-        "eos_token": args.eos_token,
-    }
     if args.tokenization == "huggingface":
         if args.tokenizer_file is None:
             raise ValueError(
@@ -148,22 +143,29 @@ def _build_model(
             raise ValueError(
                 f"could not load tokenizer file {args.tokenizer_file}: {error}"
             ) from error
-        return TrigramLanguageModel(tokenizer=tokenizer, **special_tokens)
+        return TrigramLanguageModel(
+            tokenizer=tokenizer,
+            unk_token=args.unk_token,
+            bos_token=args.bos_token,
+            eos_token=args.eos_token,
+        )
 
     if args.tokenizer_file is not None:
         raise ValueError(
             "--tokenizer-file can only be used with --tokenization huggingface"
-        )
-    if any(token is not None for token in special_tokens.values()):
-        raise ValueError(
-            "special-token options can only be used with Hugging Face tokenization"
         )
 
     vocabulary = build_vocabulary(training_sentences, args.tokenization)
     model_tokenization = (
         "whitespace" if args.tokenization == "word" else "character"
     )
-    return TrigramLanguageModel(vocabulary, tokenization=model_tokenization)
+    return TrigramLanguageModel(
+        vocabulary,
+        tokenization=model_tokenization,
+        unk_token=args.unk_token,
+        bos_token=args.bos_token,
+        eos_token=args.eos_token,
+    )
 
 
 def _format_number(value: float) -> str:

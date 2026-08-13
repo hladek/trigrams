@@ -118,7 +118,12 @@ class HuggingFaceTokenizer:
             raise TypeError("all vocabulary entries must be strings")
         if len(tokens) != len(set(tokens)):
             raise ValueError("vocabulary entries must be unique")
-        for special_token in (unk_token, bos_token, eos_token):
+
+        # KenLM practice: <unk> is the very first entry (index 0) in the vocabulary.
+        # BOS/EOS go after the real vocabulary.
+        if unk_token not in tokens:
+            tokens.insert(0, unk_token)
+        for special_token in (bos_token, eos_token):
             if special_token not in tokens:
                 tokens.append(special_token)
 
@@ -313,7 +318,13 @@ class _Discounts:
 
 
 class TrigramLanguageModel:
-    """Fixed-vocabulary trigram model with modified Kneser--Ney smoothing."""
+    """Fixed-vocabulary trigram model with interpolated Kneser--Ney smoothing.
+
+    Follows KenLM practices: the unknown token sits at index 0 in the vocabulary
+    and is treated as an ordinary token — its probability comes from the same
+    smoothing statistics that govern every other entry, so out-of-vocabulary words
+    cannot improperly outscore rare words seen during training.
+    """
 
     _FILE_FORMAT = "tokeneval.trigram-language-model"
     _FILE_VERSION = 1
@@ -327,11 +338,8 @@ class TrigramLanguageModel:
         unk_token: str | None = None,
         bos_token: str | None = None,
         eos_token: str | None = None,
-        unk_pseudocount: float = 1.0,
         fallback_discount: float = 0.75,
     ) -> None:
-        if not math.isfinite(unk_pseudocount) or unk_pseudocount <= 0:
-            raise ValueError("unk_pseudocount must be finite and greater than zero")
         if not math.isfinite(fallback_discount) or not 0 < fallback_discount < 1:
             raise ValueError("fallback_discount must be finite and between 0 and 1")
 
@@ -376,7 +384,6 @@ class TrigramLanguageModel:
                 bos_token=bos_token,
                 eos_token=eos_token,
             )
-        self.unk_pseudocount = float(unk_pseudocount)
         self.fallback_discount = float(fallback_discount)
         self._prediction_ids = tuple(
             token_id
@@ -518,9 +525,7 @@ class TrigramLanguageModel:
             context: bigram_context_discounts[context] / total
             for context, total in bigram_context_totals.items()
         }
-        self._continuation_total = (
-            float(sum(continuation_unigrams.values())) + self.unk_pseudocount
-        )
+        self._continuation_total = float(sum(continuation_unigrams.values()))
         self._is_trained = True
 
     def save(self, path: str | Path) -> None:
@@ -536,7 +541,6 @@ class TrigramLanguageModel:
                 "eos_token": self.tokenizer.eos_token,
             },
             "configuration": {
-                "unk_pseudocount": self.unk_pseudocount,
                 "fallback_discount": self.fallback_discount,
             },
             "trained": self.is_trained,
@@ -577,7 +581,6 @@ class TrigramLanguageModel:
             )
             model = cls(
                 tokenizer=tokenizer,
-                unk_pseudocount=configuration["unk_pseudocount"],
                 fallback_discount=configuration["fallback_discount"],
             )
             trained = payload["trained"]
@@ -702,7 +705,6 @@ class TrigramLanguageModel:
 
         new_model = TrigramLanguageModel(
             tokenizer=self.tokenizer,
-            unk_pseudocount=self.unk_pseudocount,
             fallback_discount=self.fallback_discount,
         )
         new_model._set_fitted_counts(
@@ -712,8 +714,6 @@ class TrigramLanguageModel:
 
     def _unigram_probability(self, token_id: int) -> float:
         count = float(self._continuation_unigram_counts.get(token_id, 0))
-        if token_id == self.tokenizer.unk_id:
-            count += self.unk_pseudocount
         return count / self._continuation_total
 
     def _bigram_probability(

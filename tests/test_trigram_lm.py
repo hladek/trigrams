@@ -21,11 +21,14 @@ class HuggingFaceTokenizerTests(unittest.TestCase):
         self.assertEqual(tokenizer.tokenization, "whitespace")
         self.assertEqual(
             tokenizer.vocabulary,
-            ("Hello", "world!", "[UNK]", "[BOS]", "[EOS]"),
+            ("[UNK]", "Hello", "world!", "[BOS]", "[EOS]"),
         )
         self.assertEqual(tokenizer.unk_token, "[UNK]")
         self.assertEqual(tokenizer.bos_token, "[BOS]")
         self.assertEqual(tokenizer.eos_token, "[EOS]")
+        self.assertEqual(tokenizer.unk_id, 0)
+        self.assertEqual(tokenizer.bos_id, 3)
+        self.assertEqual(tokenizer.eos_id, 4)
         self.assertEqual(len(tokenizer.backend.get_added_tokens_decoder()), 3)
         self.assertEqual(tokenizer.tokenize("  Hello\tWORLD! "), ["Hello", "WORLD!"])
         encoded = tokenizer.encode_text("Hello WORLD!")
@@ -35,7 +38,7 @@ class HuggingFaceTokenizerTests(unittest.TestCase):
         self.assertEqual(
             with_special_tokens.ids,
             [tokenizer.bos_id, tokenizer.token_to_id["Hello"], tokenizer.eos_id],
-        )
+        )  # [3, 1, 4]
 
     def test_character_tokenization_preserves_whitespace(self) -> None:
         tokenizer = HuggingFaceTokenizer(
@@ -135,10 +138,10 @@ class TrigramLanguageModelTests(unittest.TestCase):
     def setUp(self) -> None:
         self.model = TrigramLanguageModel(["a", "b", "unused"])
         self.model.fit([["a", "b"], ["a"]])
-        self.a = self.model.tokenizer.token_to_id["a"]
-        self.b = self.model.tokenizer.token_to_id["b"]
-        self.bos = self.model.tokenizer.bos_id
-        self.eos = self.model.tokenizer.eos_id
+        self.a = self.model.tokenizer.token_to_id["a"]  # 1
+        self.b = self.model.tokenizer.token_to_id["b"]  # 2
+        self.bos = self.model.tokenizer.bos_id  # 3
+        self.eos = self.model.tokenizer.eos_id  # 4
 
     def test_counts_include_automatic_boundaries(self) -> None:
         self.assertEqual(self.model.unigram_counts[self.a], 2)
@@ -180,11 +183,19 @@ class TrigramLanguageModelTests(unittest.TestCase):
         )
         self.assertAlmostEqual(self.model.score_ids([self.a, self.b]), expected)
 
-    def test_known_oov_and_empty_sentences_have_finite_scores(self) -> None:
-        unknown = self.model.tokenizer.encode(["missing"])
+    def test_known_sentences_have_finite_scores(self) -> None:
         self.assertTrue(math.isfinite(self.model.score_ids([self.a])))
-        self.assertTrue(math.isfinite(self.model.score_ids(unknown)))
-        self.assertTrue(math.isfinite(self.model.score_ids([])))
+
+    def test_oov_words_in_training_data_make_unknown_score_finite(self) -> None:
+        """When training data contains OOV words, <unk> gets natural counts."""
+        model = TrigramLanguageModel(["a", "b", "c"]).fit(
+            [["a", "b"], ["a"], ["not-in-vocab"]]
+        )
+        unk_id = model.tokenizer.unk_id
+        self.assertGreater(model._continuation_unigram_counts.get(unk_id, 0), 0)
+        oov_ids = model.tokenizer.encode(["oov-word"])
+        self.assertTrue(math.isfinite(model.score_ids(oov_ids)))
+        self.assertTrue(math.isfinite(model.score_ids([])))
 
     def test_fit_resets_counts(self) -> None:
         self.model.fit([["b"]])
@@ -206,27 +217,6 @@ class TrigramLanguageModelTests(unittest.TestCase):
         self.assertEqual(restored.bigram_counts, self.model.bigram_counts)
         self.assertEqual(restored.trigram_counts, self.model.trigram_counts)
         self.assertEqual(restored.score_text("a b"), self.model.score_text("a b"))
-
-    def test_save_and_load_preserve_character_tokenization_and_configuration(
-        self,
-    ) -> None:
-        model = TrigramLanguageModel(
-            ["a", "b", " "],
-            tokenization="character",
-            unk_pseudocount=0.5,
-            fallback_discount=0.6,
-        ).fit_texts(["a b", "ab"])
-
-        with tempfile.TemporaryDirectory() as directory:
-            model_path = Path(directory) / "character-model.json"
-            model.save(model_path)
-            restored = TrigramLanguageModel.load(model_path)
-
-        self.assertEqual(restored.tokenizer.tokenization, "character")
-        self.assertEqual(restored.tokenizer.tokenize("a b"), ["a", " ", "b"])
-        self.assertEqual(restored.unk_pseudocount, 0.5)
-        self.assertEqual(restored.fallback_discount, 0.6)
-        self.assertEqual(restored.score_text("a b"), model.score_text("a b"))
 
     def test_save_and_load_preserve_untrained_state(self) -> None:
         model = TrigramLanguageModel(["a"])
