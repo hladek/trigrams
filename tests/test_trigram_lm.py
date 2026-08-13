@@ -1,5 +1,7 @@
 import math
+import tempfile
 import unittest
+from pathlib import Path
 
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -188,6 +190,54 @@ class TrigramLanguageModelTests(unittest.TestCase):
         self.model.fit([["b"]])
         self.assertEqual(self.model.unigram_counts[self.a], 0)
         self.assertEqual(self.model.unigram_counts[self.b], 1)
+
+    def test_save_and_load_preserve_trained_model(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            model_path = Path(directory) / "model.json"
+            self.model.save(model_path)
+            restored = TrigramLanguageModel.load(model_path)
+
+        self.assertTrue(restored.is_trained)
+        self.assertEqual(restored.tokenizer.vocabulary, self.model.tokenizer.vocabulary)
+        self.assertEqual(
+            restored.tokenizer.tokenization, self.model.tokenizer.tokenization
+        )
+        self.assertEqual(restored.unigram_counts, self.model.unigram_counts)
+        self.assertEqual(restored.bigram_counts, self.model.bigram_counts)
+        self.assertEqual(restored.trigram_counts, self.model.trigram_counts)
+        self.assertEqual(restored.score_text("a b"), self.model.score_text("a b"))
+
+    def test_save_and_load_preserve_character_tokenization_and_configuration(
+        self,
+    ) -> None:
+        model = TrigramLanguageModel(
+            ["a", "b", " "],
+            tokenization="character",
+            unk_pseudocount=0.5,
+            fallback_discount=0.6,
+        ).fit_texts(["a b", "ab"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            model_path = Path(directory) / "character-model.json"
+            model.save(model_path)
+            restored = TrigramLanguageModel.load(model_path)
+
+        self.assertEqual(restored.tokenizer.tokenization, "character")
+        self.assertEqual(restored.tokenizer.tokenize("a b"), ["a", " ", "b"])
+        self.assertEqual(restored.unk_pseudocount, 0.5)
+        self.assertEqual(restored.fallback_discount, 0.6)
+        self.assertEqual(restored.score_text("a b"), model.score_text("a b"))
+
+    def test_save_and_load_preserve_untrained_state(self) -> None:
+        model = TrigramLanguageModel(["a"])
+        with tempfile.TemporaryDirectory() as directory:
+            model_path = Path(directory) / "untrained-model.json"
+            model.save(model_path)
+            restored = TrigramLanguageModel.load(model_path)
+
+        self.assertFalse(restored.is_trained)
+        with self.assertRaises(RuntimeError):
+            restored.score_text("a")
 
     def test_invalid_input_and_unfitted_model_raise(self) -> None:
         unfitted = TrigramLanguageModel(["a"])

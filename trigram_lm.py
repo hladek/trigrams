@@ -7,10 +7,12 @@ provides the corresponding string-to-ID mapping.
 
 from __future__ import annotations
 
+import json
 import math
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
 
@@ -178,6 +180,31 @@ class HuggingFaceTokenizer:
             )
         return unk_token, bos_token, eos_token
 
+    @classmethod
+    def _from_serialized(
+        cls,
+        serialized: str,
+        *,
+        tokenization: Tokenization,
+        unk_token: str,
+        bos_token: str,
+        eos_token: str,
+    ) -> HuggingFaceTokenizer:
+        if tokenization not in ("whitespace", "character", "huggingface"):
+            raise ValueError(f"invalid saved tokenization: {tokenization!r}")
+        try:
+            backend = Tokenizer.from_str(serialized)
+        except Exception as error:
+            raise ValueError(f"invalid saved tokenizer: {error}") from error
+        tokenizer = cls(
+            backend,
+            unk_token=unk_token,
+            bos_token=bos_token,
+            eos_token=eos_token,
+        )
+        tokenizer._tokenization = tokenization
+        return tokenizer
+
     @property
     def backend(self) -> Tokenizer:
         """The wrapped tokenizer instance."""
@@ -287,6 +314,9 @@ class _Discounts:
 
 class TrigramLanguageModel:
     """Fixed-vocabulary trigram model with modified Kneser--Ney smoothing."""
+
+    _FILE_FORMAT = "tokeneval.trigram-language-model"
+    _FILE_VERSION = 1
 
     def __init__(
         self,
@@ -431,7 +461,18 @@ class TrigramLanguageModel:
                 bigram_counts[previous, current] += 1
                 trigram_counts[previous_two, previous, current] += 1
 
-        continuation_predecessors: defaultdict[tuple[int, int], set[int]] = defaultdict(set)
+        self._set_fitted_counts(unigram_counts, bigram_counts, trigram_counts)
+        return self
+
+    def _set_fitted_counts(
+        self,
+        unigram_counts: Counter[int],
+        bigram_counts: Counter[tuple[int, int]],
+        trigram_counts: Counter[tuple[int, int, int]],
+    ) -> None:
+        continuation_predecessors: defaultdict[
+            tuple[int, int], set[int]
+        ] = defaultdict(set)
         for previous_two, previous, current in trigram_counts:
             continuation_predecessors[previous, current].add(previous_two)
         continuation_bigrams = Counter(
@@ -481,7 +522,100 @@ class TrigramLanguageModel:
             float(sum(continuation_unigrams.values())) + self.unk_pseudocount
         )
         self._is_trained = True
-        return self
+
+    def save(self, path: str | Path) -> None:
+        """Save the tokenizer, configuration, and learned counts as JSON."""
+        payload = {
+            "format": self._FILE_FORMAT,
+            "version": self._FILE_VERSION,
+            "tokenizer": {
+                "json": self.tokenizer.backend.to_str(),
+                "tokenization": self.tokenizer.tokenization,
+                "unk_token": self.tokenizer.unk_token,
+                "bos_token": self.tokenizer.bos_token,
+                "eos_token": self.tokenizer.eos_token,
+            },
+            "configuration": {
+                "unk_pseudocount": self.unk_pseudocount,
+                "fallback_discount": self.fallback_discount,
+            },
+            "trained": self.is_trained,
+            "trigram_counts": [
+                [previous_two, previous, current, count]
+                for (previous_two, previous, current), count in sorted(
+                    self.trigram_counts.items()
+                )
+            ],
+        }
+        Path(path).write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    @classmethod
+    def load(cls, path: str | Path) -> TrigramLanguageModel:
+        """Load a model previously written by :meth:`save`."""
+        try:
+            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        except json.JSONDecodeError as error:
+            raise ValueError(f"invalid model JSON: {error}") from error
+
+        if not isinstance(payload, dict) or payload.get("format") != cls._FILE_FORMAT:
+            raise ValueError("file is not a tokeneval trigram language model")
+        if payload.get("version") != cls._FILE_VERSION:
+            raise ValueError(f"unsupported model version: {payload.get('version')!r}")
+
+        try:
+            tokenizer_data = payload["tokenizer"]
+            configuration = payload["configuration"]
+            tokenizer = HuggingFaceTokenizer._from_serialized(
+                tokenizer_data["json"],
+                tokenization=tokenizer_data["tokenization"],
+                unk_token=tokenizer_data["unk_token"],
+                bos_token=tokenizer_data["bos_token"],
+                eos_token=tokenizer_data["eos_token"],
+            )
+            model = cls(
+                tokenizer=tokenizer,
+                unk_pseudocount=configuration["unk_pseudocount"],
+                fallback_discount=configuration["fallback_discount"],
+            )
+            trained = payload["trained"]
+            serialized_counts = payload["trigram_counts"]
+        except (KeyError, TypeError) as error:
+            raise ValueError("model file is missing required data") from error
+
+        if type(trained) is not bool or not isinstance(serialized_counts, list):
+            raise ValueError("model file contains invalid training data")
+
+        trigram_counts: Counter[tuple[int, int, int]] = Counter()
+        for entry in serialized_counts:
+            if not isinstance(entry, list) or len(entry) != 4:
+                raise ValueError("model file contains an invalid trigram count")
+            previous_two, previous, current, count = entry
+            for token_id in (previous_two, previous, current):
+                model.tokenizer._validate_id(token_id)
+            if current == model.tokenizer.bos_id:
+                raise ValueError("model file predicts the BOS token")
+            if type(count) is not int or count <= 0:
+                raise ValueError("model file contains an invalid trigram count")
+            trigram = (previous_two, previous, current)
+            if trigram in trigram_counts:
+                raise ValueError("model file contains duplicate trigram counts")
+            trigram_counts[trigram] = count
+
+        if not trained:
+            if trigram_counts:
+                raise ValueError("untrained model file contains learned counts")
+            return model
+
+        unigram_counts: Counter[int] = Counter()
+        bigram_counts: Counter[tuple[int, int]] = Counter()
+        for (_, previous, current), count in trigram_counts.items():
+            unigram_counts[current] += count
+            bigram_counts[previous, current] += count
+        model._set_fitted_counts(unigram_counts, bigram_counts, trigram_counts)
+        return model
 
     def conditional_probability(
         self, token_id: int, history_ids: Sequence[int] = ()

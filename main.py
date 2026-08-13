@@ -72,7 +72,7 @@ def evaluate(
 
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="tokeneval",
+        prog="trigrams",
         description=(
             "Train a trigram language model on one sentence-per-line text and "
             "evaluate it on another file."

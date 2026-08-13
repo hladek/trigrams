@@ -1,4 +1,9 @@
-# tokeneval
+# Trigrams
+
+`Trigrams` is a pure-Python trigram language model and evaluation CLI for
+scoring text with modified Kneser--Ney smoothing. It works with Hugging Face
+`tokenizers`, including existing `tokenizer.json` files and their vocabulary
+IDs, so it can be used with your current tokenization pipeline.
 
 `trigram_lm.py` contains an in-memory trigram language model with a fixed
 integer vocabulary and interpolated modified Kneser--Ney smoothing.
@@ -12,6 +17,18 @@ model.fit([["the", "cat", "sat"], ["the", "cat"]])
 token_ids = model.tokenizer.encode_text("the cat")
 log10_probability = model.score_ids(token_ids)
 ```
+
+Save a trained model to a portable JSON file and load it again without
+retraining:
+
+```python
+model.save("model.json")
+restored_model = TrigramLanguageModel.load("model.json")
+log10_probability = restored_model.score_text("the cat")
+```
+
+The saved file includes the tokenizer, special-token configuration, smoothing
+parameters, and learned counts. Untrained models can also be saved and loaded.
 
 Tokenization defaults to splitting on whitespace while preserving case and
 punctuation. Character tokenization can be selected when constructing either a
@@ -65,14 +82,14 @@ Train on one text file and evaluate another in a single command. Each non-blank
 line is treated as a sentence:
 
 ```shell
-tokeneval train.txt evaluation.txt --tokenization word
-tokeneval train.txt evaluation.txt --tokenization character
+trigrams train.txt evaluation.txt --tokenization word
+trigrams train.txt evaluation.txt --tokenization character
 ```
 
 Use an existing Hugging Face `tokenizer.json` with:
 
 ```shell
-tokeneval train.txt evaluation.txt \
+trigrams train.txt evaluation.txt \
   --tokenization huggingface \
   --tokenizer-file tokenizer.json
 ```

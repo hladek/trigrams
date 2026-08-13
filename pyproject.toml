@@ -1,7 +1,7 @@
 [project]
-name = "tokeneval"
+name = "trigrams"
 version = "0.1.0"
-description = "Add your description here"
+description = "Pure-Python trigram language model and evaluation CLI"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -9,4 +9,4 @@ dependencies = [
 ]
 
 [project.scripts]
-tokeneval = "main:main"
+trigrams = "main:main"
