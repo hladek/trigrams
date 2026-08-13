@@ -1,6 +1,179 @@
-def main():
-    print("Hello from tokeneval!")
+"""Command-line interface for training and evaluating the trigram model."""
+
+from __future__ import annotations
+
+import argparse
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from tokenizers import Tokenizer
+from tokenizers.pre_tokenizers import WhitespaceSplit
+
+from trigram_lm import TrigramLanguageModel
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    sentences: int
+    tokens: int
+    log10_probability: float
+
+    @property
+    def average_negative_log10_probability(self) -> float:
+        return -self.log10_probability / self.tokens
+
+    @property
+    def perplexity(self) -> float:
+        try:
+            return 10**self.average_negative_log10_probability
+        except OverflowError:
+            return math.inf
+
+
+def read_sentences(path: Path, encoding: str = "utf-8") -> list[str]:
+    """Read non-blank lines from *path*, treating each as one sentence."""
+    return [
+        line
+        for line in path.read_text(encoding=encoding).splitlines()
+        if line.strip()
+    ]
+
+
+def build_vocabulary(sentences: Sequence[str], tokenization: str) -> list[str]:
+    """Build an insertion-ordered word or character vocabulary."""
+    if tokenization == "word":
+        pre_tokenizer = WhitespaceSplit()
+        tokenized = (
+            (token for token, _ in pre_tokenizer.pre_tokenize_str(sentence))
+            for sentence in sentences
+        )
+    elif tokenization == "character":
+        tokenized = (iter(sentence) for sentence in sentences)
+    else:
+        raise ValueError("tokenization must be 'word' or 'character'")
+
+    return list(dict.fromkeys(token for sentence in tokenized for token in sentence))
+
+
+def evaluate(
+    model: TrigramLanguageModel, sentences: Sequence[str]
+) -> Evaluation:
+    """Score sentences and calculate corpus-level evaluation totals."""
+    log10_probability = 0.0
+    token_count = 0
+    for sentence in sentences:
+        token_ids = model.tokenizer.encode_text(sentence)
+        log10_probability += model.score_ids(token_ids)
+        token_count += len(token_ids) + 1  # Include the predicted EOS token.
+    return Evaluation(len(sentences), token_count, log10_probability)
+
+
+def create_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tokeneval",
+        description=(
+            "Train a trigram language model on one sentence-per-line text and "
+            "evaluate it on another file."
+        ),
+    )
+    parser.add_argument("train_file", type=Path, help="training text file")
+    parser.add_argument("evaluation_file", type=Path, help="evaluation text file")
+    parser.add_argument(
+        "--tokenization",
+        choices=("word", "character", "huggingface"),
+        default="word",
+        help="tokenization strategy (default: word)",
+    )
+    parser.add_argument(
+        "--tokenizer-file",
+        type=Path,
+        help="tokenizer.json used with --tokenization huggingface",
+    )
+    parser.add_argument("--unk-token", help="existing tokenizer's unknown token")
+    parser.add_argument("--bos-token", help="existing tokenizer's BOS token")
+    parser.add_argument("--eos-token", help="existing tokenizer's EOS token")
+    parser.add_argument(
+        "--encoding", default="utf-8", help="input file encoding (default: utf-8)"
+    )
+    return parser
+
+
+def _build_model(
+    args: argparse.Namespace, training_sentences: list[str]
+) -> TrigramLanguageModel:
+    special_tokens = {
+        "unk_token": args.unk_token,
+        "bos_token": args.bos_token,
+        "eos_token": args.eos_token,
+    }
+    if args.tokenization == "huggingface":
+        if args.tokenizer_file is None:
+            raise ValueError(
+                "--tokenizer-file is required with --tokenization huggingface"
+            )
+        try:
+            tokenizer = Tokenizer.from_file(str(args.tokenizer_file))
+        except Exception as error:
+            raise ValueError(
+                f"could not load tokenizer file {args.tokenizer_file}: {error}"
+            ) from error
+        return TrigramLanguageModel(tokenizer=tokenizer, **special_tokens)
+
+    if args.tokenizer_file is not None:
+        raise ValueError(
+            "--tokenizer-file can only be used with --tokenization huggingface"
+        )
+    if any(token is not None for token in special_tokens.values()):
+        raise ValueError(
+            "special-token options can only be used with Hugging Face tokenization"
+        )
+
+    vocabulary = build_vocabulary(training_sentences, args.tokenization)
+    model_tokenization = (
+        "whitespace" if args.tokenization == "word" else "character"
+    )
+    return TrigramLanguageModel(vocabulary, tokenization=model_tokenization)
+
+
+def _format_number(value: float) -> str:
+    if math.isinf(value):
+        return "infinity" if value > 0 else "-infinity"
+    return f"{value:.12g}"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = create_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        training_sentences = read_sentences(args.train_file, args.encoding)
+        evaluation_sentences = read_sentences(args.evaluation_file, args.encoding)
+        if not training_sentences:
+            raise ValueError("training file contains no non-blank sentences")
+        if not evaluation_sentences:
+            raise ValueError("evaluation file contains no non-blank sentences")
+
+        model = _build_model(args, training_sentences)
+        model.fit_texts(training_sentences)
+        result = evaluate(model, evaluation_sentences)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
+    print(f"Tokenization: {args.tokenization}")
+    print(f"Vocabulary size: {len(model.tokenizer)}")
+    print(f"Training sentences: {len(training_sentences)}")
+    print(f"Evaluation sentences: {result.sentences}")
+    print(f"Evaluation tokens (including EOS): {result.tokens}")
+    print(f"Total log10 probability: {_format_number(result.log10_probability)}")
+    print(
+        "Average negative log10 probability: "
+        f"{_format_number(result.average_negative_log10_probability)}"
+    )
+    print(f"Perplexity: {_format_number(result.perplexity)}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

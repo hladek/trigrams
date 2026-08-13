@@ -58,3 +58,26 @@ Run the tests with:
 ```shell
 python3 -m unittest discover -s tests -v
 ```
+
+## Command line
+
+Train on one text file and evaluate another in a single command. Each non-blank
+line is treated as a sentence:
+
+```shell
+tokeneval train.txt evaluation.txt --tokenization word
+tokeneval train.txt evaluation.txt --tokenization character
+```
+
+Use an existing Hugging Face `tokenizer.json` with:
+
+```shell
+tokeneval train.txt evaluation.txt \
+  --tokenization huggingface \
+  --tokenizer-file tokenizer.json
+```
+
+Common special-token conventions are detected automatically. For other
+tokenizers, pass `--unk-token`, `--bos-token`, and `--eos-token`. The output
+includes corpus log probability, average negative log probability, and
+perplexity; token totals include one predicted EOS token per sentence.
