@@ -25,10 +25,11 @@ model = TrigramLanguageModel(
 token_ids = model.tokenizer.encode_text("a cat")
 ```
 
-Character tokenization preserves every character, including whitespace.
-Unknown tokens map to `<unk>`. The model automatically adds two `<s>` tokens
-before each sentence and one `</s>` token after it, so boundary tokens must not
-be supplied to `fit()` or `score_ids()`.
+Both built-in modes use a Hugging Face `WordLevel` tokenizer. Character
+tokenization preserves every character, including whitespace. Unknown tokens
+map to `[UNK]`. The model automatically adds two `[BOS]` tokens before each
+sentence and one `[EOS]` token after it, so boundary tokens must not be supplied
+to `fit()` or `score_ids()`.
 
 An existing Hugging Face `tokenizers.Tokenizer` can also be used directly:
 
@@ -36,12 +37,19 @@ An existing Hugging Face `tokenizers.Tokenizer` can also be used directly:
 from tokenizers import Tokenizer
 
 tokenizer = Tokenizer.from_file("tokenizer.json")
-model = TrigramLanguageModel(tokenizer=tokenizer)
+model = TrigramLanguageModel(
+    tokenizer=tokenizer,
+    unk_token="[UNK]",
+    bos_token="[CLS]",
+    eos_token="[SEP]",
+)
 model.fit_texts(["the cat sat", "the cat"])
 log10_probability = model.score_text("the cat")
 ```
 
-The existing tokenizer and its vocabulary IDs are preserved. Its automatic
+The existing tokenizer and its vocabulary IDs are preserved. Common
+`[CLS]`/`[SEP]`, `[BOS]`/`[EOS]`, and `<s>`/`</s>` pairs are detected
+automatically; explicit names support other conventions. Automatic
 special-token post-processing is disabled because the trigram model supplies
 its own sentence boundaries.
 

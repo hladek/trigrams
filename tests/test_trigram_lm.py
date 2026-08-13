@@ -9,26 +9,34 @@ from tokenizers.processors import TemplateProcessing
 from trigram_lm import (
     HuggingFaceTokenizer,
     TrigramLanguageModel,
-    VocabularyTokenizer,
 )
 
 
-class VocabularyTokenizerTests(unittest.TestCase):
+class HuggingFaceTokenizerTests(unittest.TestCase):
     def test_tokenization_ids_oov_and_decode(self) -> None:
-        tokenizer = VocabularyTokenizer(["Hello", "world!"])
+        tokenizer = HuggingFaceTokenizer(["Hello", "world!"])
 
         self.assertEqual(tokenizer.tokenization, "whitespace")
         self.assertEqual(
             tokenizer.vocabulary,
-            ("Hello", "world!", "<unk>", "<s>", "</s>"),
+            ("Hello", "world!", "[UNK]", "[BOS]", "[EOS]"),
         )
+        self.assertEqual(tokenizer.unk_token, "[UNK]")
+        self.assertEqual(tokenizer.bos_token, "[BOS]")
+        self.assertEqual(tokenizer.eos_token, "[EOS]")
+        self.assertEqual(len(tokenizer.backend.get_added_tokens_decoder()), 3)
         self.assertEqual(tokenizer.tokenize("  Hello\tWORLD! "), ["Hello", "WORLD!"])
         encoded = tokenizer.encode_text("Hello WORLD!")
         self.assertEqual(encoded, [tokenizer.token_to_id["Hello"], tokenizer.unk_id])
-        self.assertEqual(tokenizer.decode(encoded), ["Hello", "<unk>"])
+        self.assertEqual(tokenizer.decode(encoded), ["Hello", "[UNK]"])
+        with_special_tokens = tokenizer.backend.encode("Hello")
+        self.assertEqual(
+            with_special_tokens.ids,
+            [tokenizer.bos_id, tokenizer.token_to_id["Hello"], tokenizer.eos_id],
+        )
 
     def test_character_tokenization_preserves_whitespace(self) -> None:
-        tokenizer = VocabularyTokenizer(
+        tokenizer = HuggingFaceTokenizer(
             ["H", "i", " ", "\t"], tokenization="character"
         )
 
@@ -44,27 +52,35 @@ class VocabularyTokenizerTests(unittest.TestCase):
 
     def test_rejects_unknown_tokenization_strategy(self) -> None:
         with self.assertRaises(ValueError):
-            VocabularyTokenizer(["word"], tokenization="words")  # type: ignore[arg-type]
+            HuggingFaceTokenizer(["word"], tokenization="words")  # type: ignore[arg-type]
 
     def test_rejects_duplicate_vocabulary_and_explicit_boundaries(self) -> None:
         with self.assertRaises(ValueError):
-            VocabularyTokenizer(["duplicate", "duplicate"])
+            HuggingFaceTokenizer(["duplicate", "duplicate"])
 
-        tokenizer = VocabularyTokenizer(["word"])
+        tokenizer = HuggingFaceTokenizer(["word"])
         with self.assertRaises(ValueError):
-            tokenizer.encode(["<s>"])
+            tokenizer.encode(["[BOS]"])
         with self.assertRaises(ValueError):
-            tokenizer.encode(["</s>"])
+            tokenizer.encode(["[EOS]"])
 
-
-class HuggingFaceTokenizerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.backend = Tokenizer(
-            WordLevel({"[UNK]": 0, "hello": 1, "world": 2, "[CLS]": 3}, unk_token="[UNK]")
+            WordLevel(
+                {
+                    "[UNK]": 0,
+                    "hello": 1,
+                    "world": 2,
+                    "[CLS]": 3,
+                    "[SEP]": 4,
+                },
+                unk_token="[UNK]",
+            )
         )
         self.backend.pre_tokenizer = Whitespace()
         self.backend.post_processor = TemplateProcessing(
-            single="[CLS] $A", special_tokens=[("[CLS]", 3)]
+            single="[CLS] $A [SEP]",
+            special_tokens=[("[CLS]", 3), ("[SEP]", 4)],
         )
 
     def test_wraps_existing_tokenizer_without_modifying_it(self) -> None:
@@ -76,7 +92,9 @@ class HuggingFaceTokenizerTests(unittest.TestCase):
         self.assertEqual(tokenizer.encode_text("hello world"), [1, 2])
         self.assertEqual(tokenizer.decode([1, 2]), ["hello", "world"])
         self.assertEqual(tokenizer.unk_id, 0)
-        self.assertEqual(self.backend.get_vocab_size(), 4)
+        self.assertEqual(tokenizer.bos_id, 3)
+        self.assertEqual(tokenizer.eos_id, 4)
+        self.assertEqual(self.backend.get_vocab_size(), 5)
 
     def test_model_can_train_and_score_raw_text(self) -> None:
         model = TrigramLanguageModel(tokenizer=self.backend)
@@ -89,6 +107,26 @@ class HuggingFaceTokenizerTests(unittest.TestCase):
     def test_tokenizer_can_be_passed_positionally(self) -> None:
         model = TrigramLanguageModel(self.backend)
         self.assertEqual(model.tokenizer.encode_text("hello world"), [1, 2])
+
+    def test_existing_tokenizer_accepts_explicit_special_tokens(self) -> None:
+        backend = Tokenizer(
+            WordLevel(
+                {"<?>": 0, "hello": 1, "<begin>": 2, "<end>": 3},
+                unk_token="<?>",
+            )
+        )
+        backend.pre_tokenizer = Whitespace()
+
+        tokenizer = HuggingFaceTokenizer(
+            backend,
+            unk_token="<?>",
+            bos_token="<begin>",
+            eos_token="<end>",
+        )
+
+        self.assertEqual(tokenizer.unk_id, 0)
+        self.assertEqual(tokenizer.bos_id, 2)
+        self.assertEqual(tokenizer.eos_id, 3)
 
 
 class TrigramLanguageModelTests(unittest.TestCase):

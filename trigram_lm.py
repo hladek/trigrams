@@ -1,7 +1,7 @@
 """A small, in-memory trigram language model.
 
 The model uses interpolated modified Kneser--Ney smoothing.  Its public
-scoring interface works with integer token IDs; :class:`VocabularyTokenizer`
+scoring interface works with integer token IDs; :class:`HuggingFaceTokenizer`
 provides the corresponding string-to-ID mapping.
 """
 
@@ -15,137 +15,65 @@ from types import MappingProxyType
 from typing import Literal
 
 from tokenizers import Encoding, Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Split, WhitespaceSplit
+from tokenizers.processors import TemplateProcessing
 
 
 Tokenization = Literal["whitespace", "character", "huggingface"]
 
 
-class VocabularyTokenizer:
-    """Configurable text tokenizer backed by a fixed string vocabulary.
+class HuggingFaceTokenizer:
+    """Hugging Face-backed tokenizer for the language model.
 
-    ``whitespace`` tokenization splits on runs of whitespace. ``character``
-    tokenization emits every character, including whitespace characters.
+    A string vocabulary creates a ``WordLevel`` tokenizer using whitespace or
+    character pre-tokenization. An existing :class:`tokenizers.Tokenizer` is
+    wrapped without modifying it. Text is always encoded without post-processed
+    special tokens because sentence boundaries are managed by the language model.
     """
 
-    UNK = "<unk>"
-    BOS = "<s>"
-    EOS = "</s>"
-    SPECIAL_TOKENS = (UNK, BOS, EOS)
+    DEFAULT_UNK = "[UNK]"
+    DEFAULT_BOS = "[BOS]"
+    DEFAULT_EOS = "[EOS]"
 
     def __init__(
         self,
-        vocabulary: Iterable[str],
+        vocabulary_or_tokenizer: Iterable[str] | Tokenizer,
         *,
         tokenization: Tokenization = "whitespace",
+        unk_token: str | None = None,
+        bos_token: str | None = None,
+        eos_token: str | None = None,
     ) -> None:
-        if tokenization not in ("whitespace", "character"):
-            raise ValueError(
-                "tokenization must be either 'whitespace' or 'character'"
-            )
-
-        tokens = list(vocabulary)
-        if any(not isinstance(token, str) for token in tokens):
-            raise TypeError("all vocabulary entries must be strings")
-        if len(tokens) != len(set(tokens)):
-            raise ValueError("vocabulary entries must be unique")
-
-        for special_token in self.SPECIAL_TOKENS:
-            if special_token not in tokens:
-                tokens.append(special_token)
-
-        self._id_to_token = tuple(tokens)
-        self._token_to_id = MappingProxyType(
-            {token: token_id for token_id, token in enumerate(tokens)}
-        )
-        self._tokenization: Tokenization = tokenization
-
-    @property
-    def tokenization(self) -> Tokenization:
-        """The strategy used by :meth:`tokenize`."""
-        return self._tokenization
-
-    @property
-    def vocabulary(self) -> tuple[str, ...]:
-        return self._id_to_token
-
-    @property
-    def token_to_id(self) -> Mapping[str, int]:
-        return self._token_to_id
-
-    @property
-    def unk_id(self) -> int:
-        return self._token_to_id[self.UNK]
-
-    @property
-    def bos_id(self) -> int:
-        return self._token_to_id[self.BOS]
-
-    @property
-    def eos_id(self) -> int:
-        return self._token_to_id[self.EOS]
-
-    def __len__(self) -> int:
-        return len(self._id_to_token)
-
-    @property
-    def token_ids(self) -> tuple[int, ...]:
-        return tuple(range(len(self)))
-
-    def tokenize(self, text: str) -> list[str]:
-        """Split text using the configured tokenization strategy."""
-        if not isinstance(text, str):
-            raise TypeError("text must be a string")
-        if self.tokenization == "whitespace":
-            return text.split()
-        return list(text)
-
-    def encode(self, tokens: Iterable[str]) -> list[int]:
-        """Map tokens to IDs, mapping out-of-vocabulary tokens to ``<unk>``."""
-        encoded: list[int] = []
-        for token in tokens:
-            if not isinstance(token, str):
-                raise TypeError("tokens must be strings")
-            if token in (self.BOS, self.EOS):
+        if isinstance(vocabulary_or_tokenizer, Tokenizer):
+            if tokenization != "whitespace":
                 raise ValueError(
-                    "sentence boundary tokens are inserted automatically"
+                    "tokenization cannot be set when wrapping an existing tokenizer"
                 )
-            encoded.append(self._token_to_id.get(token, self.unk_id))
-        return encoded
+            tokenizer = vocabulary_or_tokenizer
+            tokenization = "huggingface"
+            vocabulary = tokenizer.get_vocab(with_added_tokens=True)
+            unk_token, bos_token, eos_token = self._resolve_existing_special_tokens(
+                tokenizer, vocabulary, unk_token, bos_token, eos_token
+            )
+        else:
+            if tokenization not in ("whitespace", "character"):
+                raise ValueError(
+                    "tokenization must be either 'whitespace' or 'character'"
+                )
+            unk_token = unk_token or self.DEFAULT_UNK
+            bos_token = bos_token or self.DEFAULT_BOS
+            eos_token = eos_token or self.DEFAULT_EOS
+            self._validate_special_tokens(unk_token, bos_token, eos_token)
+            tokenizer = self._build_tokenizer(
+                vocabulary_or_tokenizer,
+                tokenization,
+                unk_token,
+                bos_token,
+                eos_token,
+            )
+            vocabulary = tokenizer.get_vocab(with_added_tokens=True)
 
-    def encode_text(self, text: str) -> list[int]:
-        return self.encode(self.tokenize(text))
-
-    def decode(self, token_ids: Iterable[int]) -> list[str]:
-        decoded: list[str] = []
-        for token_id in token_ids:
-            self._validate_id(token_id)
-            decoded.append(self._id_to_token[token_id])
-        return decoded
-
-    def _validate_id(self, token_id: int) -> None:
-        if type(token_id) is not int or not 0 <= token_id < len(self):
-            raise ValueError(f"invalid token ID: {token_id!r}")
-
-
-class HuggingFaceTokenizer:
-    """Adapt an existing :mod:`tokenizers` tokenizer for the language model.
-
-    Text is encoded without the Hugging Face tokenizer's post-processed special
-    tokens because sentence boundaries are managed by :class:`TrigramLanguageModel`.
-    Existing vocabulary IDs are preserved. Missing ``<unk>``, ``<s>``, and
-    ``</s>`` entries are added only to this adapter; the wrapped tokenizer is
-    never modified.
-    """
-
-    UNK = VocabularyTokenizer.UNK
-    BOS = VocabularyTokenizer.BOS
-    EOS = VocabularyTokenizer.EOS
-
-    def __init__(self, tokenizer: Tokenizer) -> None:
-        if not isinstance(tokenizer, Tokenizer):
-            raise TypeError("tokenizer must be a tokenizers.Tokenizer")
-
-        vocabulary = tokenizer.get_vocab(with_added_tokens=True)
         if set(vocabulary.values()) != set(range(len(vocabulary))):
             raise ValueError(
                 "the Hugging Face tokenizer vocabulary IDs must be contiguous"
@@ -156,28 +84,99 @@ class HuggingFaceTokenizer:
             id_to_token[token_id] = token
 
         self._tokenizer = tokenizer
-        token_to_id = dict(vocabulary)
-
-        configured_unk = getattr(tokenizer.model, "unk_token", None)
-        unk_token = configured_unk if configured_unk in token_to_id else self.UNK
-        self._unk_id = self._get_or_append(token_to_id, id_to_token, unk_token)
-        self._bos_id = self._get_or_append(token_to_id, id_to_token, self.BOS)
-        self._eos_id = self._get_or_append(token_to_id, id_to_token, self.EOS)
-
+        self._tokenization = tokenization
+        self._unk_token = unk_token
+        self._bos_token = bos_token
+        self._eos_token = eos_token
         self._id_to_token = tuple(id_to_token)
-        self._token_to_id = MappingProxyType(token_to_id)
+        self._token_to_id = MappingProxyType(dict(vocabulary))
+        self._unk_id = vocabulary[unk_token]
+        self._bos_id = vocabulary[bos_token]
+        self._eos_id = vocabulary[eos_token]
 
     @staticmethod
-    def _get_or_append(
-        token_to_id: dict[str, int], id_to_token: list[str], token: str
-    ) -> int:
-        token_id = token_to_id.get(token)
-        if token_id is not None:
-            return token_id
-        token_id = len(id_to_token)
-        token_to_id[token] = token_id
-        id_to_token.append(token)
-        return token_id
+    def _validate_special_tokens(unk_token: str, bos_token: str, eos_token: str) -> None:
+        special_tokens = (unk_token, bos_token, eos_token)
+        if any(not isinstance(token, str) or not token for token in special_tokens):
+            raise ValueError("special tokens must be non-empty strings")
+        if len(set(special_tokens)) != len(special_tokens):
+            raise ValueError("unk, bos, and eos tokens must be distinct")
+
+    @classmethod
+    def _build_tokenizer(
+        cls,
+        vocabulary: Iterable[str],
+        tokenization: Tokenization,
+        unk_token: str,
+        bos_token: str,
+        eos_token: str,
+    ) -> Tokenizer:
+        tokens = list(vocabulary)
+        if any(not isinstance(token, str) for token in tokens):
+            raise TypeError("all vocabulary entries must be strings")
+        if len(tokens) != len(set(tokens)):
+            raise ValueError("vocabulary entries must be unique")
+        for special_token in (unk_token, bos_token, eos_token):
+            if special_token not in tokens:
+                tokens.append(special_token)
+
+        token_to_id = {token: token_id for token_id, token in enumerate(tokens)}
+        tokenizer = Tokenizer(WordLevel(token_to_id, unk_token=unk_token))
+        tokenizer.add_special_tokens([unk_token, bos_token, eos_token])
+        tokenizer.pre_tokenizer = (
+            WhitespaceSplit()
+            if tokenization == "whitespace"
+            else Split(pattern="", behavior="isolated")
+        )
+        tokenizer.post_processor = TemplateProcessing(
+            single=f"{bos_token} $A {eos_token}",
+            special_tokens=[
+                (bos_token, token_to_id[bos_token]),
+                (eos_token, token_to_id[eos_token]),
+            ],
+        )
+        return tokenizer
+
+    @classmethod
+    def _resolve_existing_special_tokens(
+        cls,
+        tokenizer: Tokenizer,
+        vocabulary: Mapping[str, int],
+        unk_token: str | None,
+        bos_token: str | None,
+        eos_token: str | None,
+    ) -> tuple[str, str, str]:
+        configured_unk = getattr(tokenizer.model, "unk_token", None)
+        unk_token = unk_token or configured_unk
+
+        if bos_token is None or eos_token is None:
+            for candidate_bos, candidate_eos in (
+                (cls.DEFAULT_BOS, cls.DEFAULT_EOS),
+                ("[CLS]", "[SEP]"),
+                ("<s>", "</s>"),
+            ):
+                if candidate_bos in vocabulary and candidate_eos in vocabulary:
+                    bos_token = bos_token or candidate_bos
+                    eos_token = eos_token or candidate_eos
+                    break
+
+        if unk_token is None or bos_token is None or eos_token is None:
+            raise ValueError(
+                "unk_token, bos_token, and eos_token must identify the existing "
+                "tokenizer's special tokens"
+            )
+        cls._validate_special_tokens(unk_token, bos_token, eos_token)
+        missing = [
+            token
+            for token in (unk_token, bos_token, eos_token)
+            if token not in vocabulary
+        ]
+        if missing:
+            raise ValueError(
+                "special tokens are not in the existing tokenizer vocabulary: "
+                + ", ".join(repr(token) for token in missing)
+            )
+        return unk_token, bos_token, eos_token
 
     @property
     def backend(self) -> Tokenizer:
@@ -186,7 +185,19 @@ class HuggingFaceTokenizer:
 
     @property
     def tokenization(self) -> Tokenization:
-        return "huggingface"
+        return self._tokenization
+
+    @property
+    def unk_token(self) -> str:
+        return self._unk_token
+
+    @property
+    def bos_token(self) -> str:
+        return self._bos_token
+
+    @property
+    def eos_token(self) -> str:
+        return self._eos_token
 
     @property
     def vocabulary(self) -> tuple[str, ...]:
@@ -217,6 +228,14 @@ class HuggingFaceTokenizer:
 
     def tokenize(self, text: str) -> list[str]:
         """Tokenize text with the wrapped tokenizer, without special tokens."""
+        if not isinstance(text, str):
+            raise TypeError("text must be a string")
+        if self.tokenization in ("whitespace", "character"):
+            assert self._tokenizer.pre_tokenizer is not None
+            return [
+                token
+                for token, _ in self._tokenizer.pre_tokenizer.pre_tokenize_str(text)
+            ]
         return self._encode(text).tokens
 
     def encode(self, tokens: Iterable[str]) -> list[int]:
@@ -275,6 +294,9 @@ class TrigramLanguageModel:
         *,
         tokenization: Tokenization = "whitespace",
         tokenizer: Tokenizer | HuggingFaceTokenizer | None = None,
+        unk_token: str | None = None,
+        bos_token: str | None = None,
+        eos_token: str | None = None,
         unk_pseudocount: float = 1.0,
         fallback_discount: float = 0.75,
     ) -> None:
@@ -292,15 +314,24 @@ class TrigramLanguageModel:
         if tokenizer is not None:
             if vocabulary is not None:
                 raise ValueError("vocabulary and tokenizer are mutually exclusive")
-            if tokenization != "whitespace":
-                raise ValueError(
-                    "tokenization cannot be set when using a Hugging Face tokenizer"
+            if isinstance(tokenizer, HuggingFaceTokenizer):
+                if any(token is not None for token in (unk_token, bos_token, eos_token)):
+                    raise ValueError(
+                        "special tokens are already configured on HuggingFaceTokenizer"
+                    )
+                if tokenization != "whitespace":
+                    raise ValueError(
+                        "tokenization cannot be set when using a configured tokenizer"
+                    )
+                self.tokenizer = tokenizer
+            else:
+                self.tokenizer = HuggingFaceTokenizer(
+                    tokenizer,
+                    tokenization=tokenization,
+                    unk_token=unk_token,
+                    bos_token=bos_token,
+                    eos_token=eos_token,
                 )
-            self.tokenizer = (
-                tokenizer
-                if isinstance(tokenizer, HuggingFaceTokenizer)
-                else HuggingFaceTokenizer(tokenizer)
-            )
         else:
             if vocabulary is None:
                 raise ValueError("vocabulary or tokenizer must be provided")
@@ -308,7 +339,13 @@ class TrigramLanguageModel:
                 raise ValueError(
                     "tokenization='huggingface' requires a Hugging Face tokenizer"
                 )
-            self.tokenizer = VocabularyTokenizer(vocabulary, tokenization=tokenization)
+            self.tokenizer = HuggingFaceTokenizer(
+                vocabulary,
+                tokenization=tokenization,
+                unk_token=unk_token,
+                bos_token=bos_token,
+                eos_token=eos_token,
+            )
         self.unk_pseudocount = float(unk_pseudocount)
         self.fallback_discount = float(fallback_discount)
         self._prediction_ids = tuple(
@@ -320,7 +357,7 @@ class TrigramLanguageModel:
 
     @property
     def prediction_ids(self) -> tuple[int, ...]:
-        """IDs that may be predicted (all vocabulary items except ``<s>``)."""
+        """IDs that may be predicted (all vocabulary items except BOS)."""
         return self._prediction_ids
 
     @property
@@ -453,7 +490,7 @@ class TrigramLanguageModel:
         self._require_trained()
         self.tokenizer._validate_id(token_id)
         if token_id == self.tokenizer.bos_id:
-            raise ValueError("<s> cannot be predicted")
+            raise ValueError("the BOS token cannot be predicted")
         for history_id in history_ids:
             self.tokenizer._validate_id(history_id)
 
@@ -563,5 +600,4 @@ __all__ = [
     "HuggingFaceTokenizer",
     "Tokenization",
     "TrigramLanguageModel",
-    "VocabularyTokenizer",
 ]
