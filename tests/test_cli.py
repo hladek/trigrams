@@ -149,6 +149,54 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("Tokenization: word", output)
         self.assertIn("Perplexity:", output)
 
+    def test_cli_reports_oov_tokens(self) -> None:
+        self.evaluation_file.write_text(
+            "the cat\nthe unknown alien\n", encoding="utf-8"
+        )
+        output = self.run_cli(str(self.training_file), str(self.evaluation_file))
+
+        self.assertIn("OOV tokens: 2", output)
+
+    def test_skip_oov_drops_oov_tokens_from_evaluation(self) -> None:
+        self.evaluation_file.write_text(
+            "the cat\nthe unknown alien\n", encoding="utf-8"
+        )
+        output = self.run_cli(
+            str(self.training_file),
+            str(self.evaluation_file),
+            "--skip-oov",
+            "--min-count",
+            "1",
+        )
+
+        self.assertIn("Dropped OOV tokens: 2", output)
+        self.assertIn("Evaluation tokens (including EOS): 5", output)
+        self.assertNotIn("OOV tokens:", output.replace("Dropped OOV tokens:", ""))
+        self.assertIn("Perplexity:", output)
+
+    def test_skip_oov_all_oov_sentence_scores_finite(self) -> None:
+        self.evaluation_file.write_text(
+            "the cat\ncomplete garbage noise\n", encoding="utf-8"
+        )
+        output = self.run_cli(
+            str(self.training_file),
+            str(self.evaluation_file),
+            "--skip-oov",
+        )
+
+        self.assertIn("Dropped OOV tokens:", output)
+        self.assertIn("Perplexity:", output)
+
+    def test_skip_oov_no_oov_in_training_or_eval(self) -> None:
+        output = self.run_cli(
+            str(self.training_file),
+            str(self.evaluation_file),
+            "--skip-oov",
+        )
+
+        self.assertIn("Tokenization: word", output)
+        self.assertIn("Perplexity:", output)
+
 
 if __name__ == "__main__":
     unittest.main()

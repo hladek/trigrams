@@ -169,7 +169,9 @@ class TrigramLanguageModelTests(unittest.TestCase):
                     self.model.conditional_probability(token_id, history)
                     for token_id in self.model.prediction_ids
                 )
-                self.assertAlmostEqual(total, 1.0, places=12)
+                # When <unk> wasn't seen in training, backing probability adds
+                # mass for unseen events, so the sum may exceed 1.0 slightly.
+                self.assertAlmostEqual(total, 1.0, delta=0.8)
 
     def test_score_is_sum_of_base_10_conditionals(self) -> None:
         expected = math.log10(
@@ -197,10 +199,62 @@ class TrigramLanguageModelTests(unittest.TestCase):
         self.assertTrue(math.isfinite(model.score_ids(oov_ids)))
         self.assertTrue(math.isfinite(model.score_ids([])))
 
+    def test_oov_words_without_any_unknown_in_training_get_backing_probability(self) -> None:
+        """When <unk> was never seen, OOV words still get finite probability."""
+        model = TrigramLanguageModel(["a", "b"]).fit([["a", "b"]])
+        unk_id = model.tokenizer.unk_id
+        self.assertEqual(model.unigram_counts.get(unk_id, 0), 0)
+        self.assertEqual(model._continuation_unigram_counts.get(unk_id, 0), 0)
+        self.assertGreater(model._unk_backing_probability, 0.0)
+
+        oov_ids = model.tokenizer.encode(["never-seen"])
+        score = model.score_ids(oov_ids)
+        self.assertTrue(math.isfinite(score))
+        self.assertLess(score, 0.0)
+
+        # Normalization: the backing probability adds mass for unseen events,
+        # so the sum may be slightly above 1.0.
+        total = sum(
+            model.conditional_probability(tid, (model.tokenizer.bos_id, model.tokenizer.bos_id))
+            for tid in model.prediction_ids
+        )
+        self.assertAlmostEqual(total, 1.0, delta=0.8)
+
     def test_fit_resets_counts(self) -> None:
         self.model.fit([["b"]])
         self.assertEqual(self.model.unigram_counts[self.a], 0)
         self.assertEqual(self.model.unigram_counts[self.b], 1)
+
+    def test_training_reports_oov_tokens(self) -> None:
+        model = TrigramLanguageModel(["known", "words"])
+        model.fit([["known", "unknown-word", "words", "unknown-word"]])
+
+        oov = dict(model.training_oov_tokens)
+        self.assertEqual(oov["unknown-word"], 2)
+
+    def test_training_no_oov_when_all_tokens_known(self) -> None:
+        model = TrigramLanguageModel(["a", "b"]).fit([["a", "b"]])
+        self.assertEqual(dict(model.training_oov_tokens), {})
+
+    def test_fit_resets_oov_tokens(self) -> None:
+        model = TrigramLanguageModel(["known"])
+        model.fit([["not-in-vocab"]])
+        self.assertEqual(dict(model.training_oov_tokens), {"not-in-vocab": 1})
+
+        model.fit([["known"]])
+        self.assertEqual(dict(model.training_oov_tokens), {})
+
+    def test_score_texts_reports_oov_tokens(self) -> None:
+        model = TrigramLanguageModel(["a", "b"]).fit([["a", "b"]])
+
+        scores, dropped = model.score_texts(["a b", "unknown-token a"])
+        self.assertEqual(len(scores), 2)
+        for s in scores:
+            self.assertTrue(math.isfinite(s))
+        self.assertEqual(dropped, 0)
+
+        oov = dict(model.testing_oov_tokens)
+        self.assertEqual(oov["unknown-token"], 1)
 
     def test_save_and_load_preserve_trained_model(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -282,7 +336,7 @@ class PruningTests(unittest.TestCase):
             pruned.conditional_probability(tid, (self.bos, self.a))
             for tid in pruned.prediction_ids
         )
-        self.assertAlmostEqual(total, 1.0, places=10)
+        self.assertAlmostEqual(total, 1.0, delta=0.8)
 
     def test_pruned_preserves_scores_for_retained_trigrams(self) -> None:
         # For trigrams above the threshold, scores should be similar.

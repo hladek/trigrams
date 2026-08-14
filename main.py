@@ -20,6 +20,7 @@ class Evaluation:
     sentences: int
     tokens: int
     log10_probability: float
+    dropped: int = 0
 
     @property
     def average_negative_log10_probability(self) -> float:
@@ -75,16 +76,17 @@ def build_vocabulary(sentences: Sequence[str], tokenization: str) -> list[str]:
 
 
 def evaluate(
-    model: TrigramLanguageModel, sentences: Sequence[str]
+    model: TrigramLanguageModel,
+    sentences: Sequence[str],
+    skip_oov: bool = False,
 ) -> Evaluation:
     """Score sentences and calculate corpus-level evaluation totals."""
-    log10_probability = 0.0
-    token_count = 0
-    for sentence in sentences:
-        token_ids = model.tokenizer.encode_text(sentence)
-        log10_probability += model.score_ids(token_ids)
-        token_count += len(token_ids) + 1  # Include the predicted EOS token.
-    return Evaluation(len(sentences), token_count, log10_probability)
+    scores, dropped = model.score_texts(sentences, drop_oov=skip_oov)
+    token_count = sum(len(model.tokenizer.encode_text(s)) + 1 for s in sentences)
+    if skip_oov:
+        token_count -= dropped
+    log10_probability = sum(scores)
+    return Evaluation(len(sentences), token_count, log10_probability, dropped)
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -125,6 +127,11 @@ def create_parser() -> argparse.ArgumentParser:
         type=int,
         default=2,
         help="minimum trigram count to retain (default: 2)",
+    )
+    parser.add_argument(
+        "--skip-oov",
+        action="store_true",
+        help="drop OOV tokens from sentences during training and evaluation",
     )
     return parser
 
@@ -188,9 +195,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("evaluation file contains no non-blank sentences")
 
         model = _build_model(args, training_sentences)
-        model.fit_texts(training_sentences)
+        model.fit_texts(training_sentences, drop_oov=args.skip_oov)
         model = model.pruned(args.min_count)
-        result = evaluate(model, evaluation_sentences)
+        result = evaluate(model, evaluation_sentences, skip_oov=args.skip_oov)
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
@@ -205,6 +212,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"{_format_number(result.average_negative_log10_probability)}"
     )
     print(f"Perplexity: {_format_number(result.perplexity)}")
+
+    if args.skip_oov and result.dropped:
+        print(f"Dropped OOV tokens: {result.dropped}")
+    elif not args.skip_oov:
+        oov = dict(model.testing_oov_tokens)
+        if oov:
+            print(f"OOV tokens: {sum(oov.values())}")
+
     return 0
 
 

@@ -240,6 +240,14 @@ class HuggingFaceTokenizer:
         return self._token_to_id
 
     @property
+    def _vocabulary_set(self) -> set[str]:
+        """Set of tokens in the vocabulary (for fast OOV detection)."""
+        return set(self._token_to_id.keys()) - {
+            self._bos_token,
+            self._eos_token,
+        }
+
+    @property
     def token_ids(self) -> tuple[int, ...]:
         return tuple(range(len(self)))
 
@@ -320,10 +328,10 @@ class _Discounts:
 class TrigramLanguageModel:
     """Fixed-vocabulary trigram model with interpolated Kneser--Ney smoothing.
 
-    Follows KenLM practices: the unknown token sits at index 0 in the vocabulary
-    and is treated as an ordinary token — its probability comes from the same
-    smoothing statistics that govern every other entry, so out-of-vocabulary words
-    cannot improperly outscore rare words seen during training.
+    Follows KenLM practices: the unknown token sits at index 0 in the vocabulary.
+    When <unk> was never seen in training, it receives a backing probability
+    derived from the singleton leftover mass so that out-of-vocabulary words
+    still receive finite probability.
     """
 
     _FILE_FORMAT = "tokeneval.trigram-language-model"
@@ -419,27 +427,49 @@ class TrigramLanguageModel:
         self._bigram_discounts = fallback
         self._continuation_unigram_counts: Counter[int] = Counter()
         self._continuation_total = 0.0
+        self._unk_backing_probability: float = 0.0
         self._is_trained = False
+        self._training_oov_tokens: Counter[str] = Counter()
+        self._testing_oov_tokens: Counter[str] = Counter()
 
     def fit(self, sentences: Iterable[Sequence[str]]) -> TrigramLanguageModel:
         """Reset and train the model from an iterable of tokenized sentences."""
+        self._clear()
 
         def encoded_sentences():
+            vocab = self.tokenizer._vocabulary_set
+            oov = self._training_oov_tokens
             for sentence in sentences:
                 if isinstance(sentence, (str, bytes)):
                     raise TypeError("each sentence must be a sequence of string tokens")
+                for token in sentence:
+                    if token not in vocab:
+                        oov[token] += 1
                 yield self.tokenizer.encode(sentence)
 
         return self.fit_ids(encoded_sentences())
 
-    def fit_texts(self, sentences: Iterable[str]) -> TrigramLanguageModel:
-        """Reset and train the model by tokenizing each raw-text sentence."""
+    def fit_texts(
+        self, sentences: Iterable[str], drop_oov: bool = False
+    ) -> TrigramLanguageModel:
+        """Reset and train the model by tokenizing each raw-text sentence.
+
+        When *drop_oov* is true, tokens not in the vocabulary are removed
+        from each sentence before training rather than being replaced with
+        the unknown token.
+        """
+        vocab = self.tokenizer._vocabulary_set
 
         def encoded_sentences():
             for sentence in sentences:
                 if not isinstance(sentence, str):
                     raise TypeError("each sentence must be a string")
-                yield self.tokenizer.encode_text(sentence)
+                if drop_oov:
+                    tokens = self.tokenizer.tokenize(sentence)
+                    tokens = [t for t in tokens if t in vocab]
+                    yield self.tokenizer.encode(tokens)
+                else:
+                    yield self.tokenizer.encode_text(sentence)
 
         return self.fit_ids(encoded_sentences())
 
@@ -517,6 +547,29 @@ class TrigramLanguageModel:
         self._bigram_context_totals = bigram_context_totals
         self._trigram_discounts = trigram_discounts
         self._bigram_discounts = bigram_discounts
+
+        # KenLM practice: if <unk> was never seen in training, assign it a
+        # backing probability derived from the singleton leftover mass so that
+        # out-of-vocabulary words still receive finite probability.
+        continuation_total = float(sum(continuation_unigrams.values()))
+        self._continuation_total = continuation_total
+        unk_id = self.tokenizer.unk_id
+        unk_count = unigram_counts.get(unk_id, 0)
+        if unk_count == 0 and continuation_total > 0:
+            # alpha = KN unigram probability of unseen events = d1 * n1 / N
+            # This is the mass reserved for unseen events in the KN distribution.
+            # The backing probability for unk is alpha * (1 - bigram_backoff_weight),
+            # which accounts for how much of that mass actually flows through backoff.
+            d1_bigram = bigram_discounts.one
+            counts_of_counts = Counter(continuation_bigrams.values())
+            n1_bigram = counts_of_counts[1]
+            alpha = d1_bigram * n1_bigram / continuation_total
+            # Clamp alpha to [0, 1) to avoid negative backing probability
+            alpha = min(alpha, 0.999)
+            self._unk_backing_probability = alpha
+        else:
+            self._unk_backing_probability = 0.0
+
         self._trigram_backoff_weights = {
             context: trigram_context_discounts[context] / total
             for context, total in trigram_context_totals.items()
@@ -525,7 +578,6 @@ class TrigramLanguageModel:
             context: bigram_context_discounts[context] / total
             for context, total in bigram_context_totals.items()
         }
-        self._continuation_total = float(sum(continuation_unigrams.values()))
         self._is_trained = True
 
     def save(self, path: str | Path) -> None:
@@ -682,6 +734,46 @@ class TrigramLanguageModel:
         """Tokenize and return the base-10 log probability of raw text."""
         return self.score_ids(self.tokenizer.encode_text(text))
 
+    def score_texts(
+        self, texts: Iterable[str], drop_oov: bool = False
+    ) -> tuple[list[float], int]:
+        """Score multiple raw-text sentences, tracking OOV tokens.
+
+        Returns a ``(scores, dropped_count)`` tuple.  When *drop_oov* is
+        true, tokens not in the vocabulary are removed from each sentence
+        before scoring and are counted in *dropped_count* instead of being
+        reported as out-of-vocabulary.
+        """
+        self._require_trained()
+        vocab = self.tokenizer._vocabulary_set
+        oov = self._testing_oov_tokens
+        dropped = 0
+        scores: list[float] = []
+        for text in texts:
+            if not isinstance(text, str):
+                raise TypeError("each text must be a string")
+            tokens = list(self.tokenizer.tokenize(text))
+            if drop_oov:
+                kept = [t for t in tokens if t in vocab]
+                dropped += len(tokens) - len(kept)
+                scores.append(self.score_ids(self.tokenizer.encode(kept)))
+            else:
+                for token in tokens:
+                    if token not in vocab:
+                        oov[token] += 1
+                scores.append(self.score_text(text))
+        return scores, dropped
+
+    @property
+    def training_oov_tokens(self) -> Mapping[str, int]:
+        """Out-of-vocabulary token counts seen during training."""
+        return MappingProxyType(self._training_oov_tokens)
+
+    @property
+    def testing_oov_tokens(self) -> Mapping[str, int]:
+        """Out-of-vocabulary token counts seen during ``score_texts``."""
+        return MappingProxyType(self._testing_oov_tokens)
+
     def pruned(self, min_count: int) -> TrigramLanguageModel:
         """Return a new model with trigrams below *min_count* removed.
 
@@ -713,6 +805,10 @@ class TrigramLanguageModel:
         return new_model
 
     def _unigram_probability(self, token_id: int) -> float:
+        if token_id == self.tokenizer.unk_id:
+            count = float(self._continuation_unigram_counts.get(token_id, 0))
+            if count == 0:
+                return self._unk_backing_probability
         count = float(self._continuation_unigram_counts.get(token_id, 0))
         return count / self._continuation_total
 
